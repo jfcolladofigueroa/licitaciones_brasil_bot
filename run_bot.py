@@ -52,6 +52,12 @@ PASOS = [
     ("integridad BD ↔ disco", [sys.executable, "verificar_integridad.py"], 30 * 60),
     ("monitor", [sys.executable, "monitor.py"], 4 * 60 * 60),
     ("limpieza de disco", ["/bin/bash", str(BASE / "limpiar_disco.sh")], 30 * 60),
+    # Añadido el 07/10/2026: la cola de "pendientes de descarga" llegó a 4.115
+    # con solo 170 abiertas. Borra de la BD las cerradas sin documentos y las
+    # sin fecha de hace más de 30 días (ver limpiar_sin_documentos.py).
+    ("limpieza BD sin documentos",
+     [sys.executable, str(BASE / "limpiar_sin_documentos.py"), "--borrar", "--desde-bot"],
+     10 * 60),
 ]
 
 
@@ -72,8 +78,9 @@ def main() -> int:
         _escribir(f, "═" * 56)
 
         for nombre, cmd, limite in PASOS:
-            if not Path(cmd[-1]).exists():
-                _escribir(f, f"⏭️  {nombre}: no existe {cmd[-1]}, se salta")
+            script = next((c for c in cmd[1:] if c.endswith((".py", ".sh"))), cmd[-1])
+            if not Path(script).exists():
+                _escribir(f, f"⏭️  {nombre}: no existe {script}, se salta")
                 continue
             _escribir(f, f"\n▶️  {nombre}  (límite {limite // 60} min)")
             try:

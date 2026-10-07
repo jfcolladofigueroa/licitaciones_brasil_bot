@@ -537,6 +537,10 @@ class BuscadorLicitacoes:
     
     def __init__(self):
         self.api = PNCP_API()
+        # Estado de la última búsqueda, para que monitor.py sepa si la pasada
+        # quedó incompleta (ver buscar()). Añadido el 07/10/2026.
+        self.fallos_consulta: List[str] = []
+        self.via_emergencia = False
 
     def _completar_por_detalle(self, lic: Licitacao) -> None:
         """
@@ -587,6 +591,15 @@ class BuscadorLicitacoes:
         # Horizonte: propuestas que cierran de hoy a 'dias_adelante' días hacia adelante.
         # El endpoint /proposta solo devuelve las que siguen ABIERTAS hoy.
         data_final = (datetime.now() + timedelta(days=dias_adelante)).strftime("%Y%m%d")
+
+        # PASADA INCOMPLETA — añadido el 07/10/2026. Ese día, a las 08:20, el
+        # Mac no resolvía pncp.gov.br (NameResolutionError): /consulta devolvió
+        # 0 en las dos modalidades, el buscador de emergencia trajo 13 y el log
+        # cerró con "pasos con fallo: 0". Nadie se enteró. Ahora cada página
+        # perdida por error queda anotada aquí y monitor.py la convierte en
+        # aviso por e-mail y en código de salida distinto de cero.
+        self.fallos_consulta = []
+        self.via_emergencia = False
 
         # Modalidades por defecto: las relevantes para servicios de TI
         if not modalidades:
@@ -663,10 +676,15 @@ class BuscadorLicitacoes:
                         sig = _siguiente(pagina, total_paginas, descendente)
                         if sig:
                             print(f"⏭️  página {pagina} omitida (error {erro})")
+                            self.fallos_consulta.append(
+                                f"{mod_nome}: página {pagina} omitida ({erro})")
                             pagina = sig; descendente = True
                             time.sleep(5)
                             continue
                         print(f"⚠️  detenido en página {pagina} (error {erro})")
+                        self.fallos_consulta.append(
+                            f"{mod_nome}: detenido en página {pagina}"
+                            f"{'/' + str(total_paginas) if total_paginas else ''} ({erro})")
                         break
 
                     if not dados:
@@ -741,6 +759,7 @@ class BuscadorLicitacoes:
         # --------------------------------------------------------------
         if not todas and termos:
             print("\n🆘 /consulta no devolvió nada en ninguna modalidad.")
+            self.via_emergencia = True
             print("   La API oficial parece caída. Usando el buscador del portal")
             print("   (/api/search) como red de emergencia.\n")
             vistos_search = set()

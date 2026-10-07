@@ -13,6 +13,9 @@ Uso:
 import argparse
 import json
 import os
+import socket
+import sys
+import time
 from datetime import datetime
 from typing import List, Optional
 
@@ -146,6 +149,9 @@ class MonitorLicitacoes:
             if cambiadas:
                 print(f"[~{cambiadas} actualizadas]", end=" ", flush=True)
 
+        # Red antes de empezar — añadido el 07/10/2026 (ver _esperar_red).
+        self._esperar_red()
+
         # Buscar
         try:
             licitacoes = self.buscador.buscar(
@@ -163,6 +169,7 @@ class MonitorLicitacoes:
             print(f"\n\n⚠️  Busca interrompida por erro: {e}")
             print(f"   ✅ {len(novas_incremental)} licitações novas já foram gravadas.")
             licitacoes = []
+            self.buscador.fallos_consulta.append(f"búsqueda interrumpida: {e}")
         
         print(f"\n📊 Total encontradas: {len(licitacoes)}")
 
@@ -171,6 +178,7 @@ class MonitorLicitacoes:
         # consulta do PNCP está fora do ar (não é normal um dia útil sem
         # nenhuma licitação aberta em todo o Brasil).
         if len(licitacoes) == 0:
+            self.buscador.fallos_consulta.append("la búsqueda devolvió 0 resultados")
             aviso = (
                 "A busca no PNCP retornou 0 (zero) resultados.\n\n"
                 "Isso normalmente significa que a API de consulta do PNCP "
@@ -203,7 +211,44 @@ class MonitorLicitacoes:
                 except Exception as e:
                     print(f"⚠️  Não foi possível enviar o alerta por e-mail: {e}")
         # ─────────────────────────────────────────────────────────────────
-        
+
+        # ── ALERTA: pasada incompleta ────────────────────────────────────
+        # El aviso de arriba solo salta con CERO resultados. El 07/10/2026 la
+        # API oficial no respondió pero el buscador de emergencia trajo 13, y
+        # como no era cero no avisó nadie. Ahora basta con que se pierda una
+        # sola página de /consulta.
+        self.pasada_incompleta = bool(self.buscador.fallos_consulta)
+        if self.pasada_incompleta and len(licitacoes) > 0:
+            fallos = self.buscador.fallos_consulta
+            print("\n" + "!"*60)
+            print("⚠️  PASADA INCOMPLETA: la API oficial del PNCP falló")
+            for f_ in fallos:
+                print(f"   - {f_}")
+            if self.buscador.via_emergencia:
+                print(f"   Solo entró lo del buscador de emergencia ({len(licitacoes)}).")
+            print("   Relanzar a mano: licitaciones_env/bin/python run_bot.py")
+            print("!"*60)
+            if enviar_email and self.email:
+                try:
+                    items = "".join(f"<li>{f_}</li>" for f_ in fallos[:20])
+                    extra = (f"<p>Solo entró lo del buscador de emergencia "
+                             f"(<b>{len(licitacoes)}</b> resultados), así que faltan "
+                             f"licitaciones.</p>") if self.buscador.via_emergencia else ""
+                    self.email.enviar_html(
+                        assunto="⚠️ Robô: pasada incompleta — la API del PNCP falló",
+                        html=(
+                            "<h2 style='color:#b60'>⚠️ Pasada incompleta</h2>"
+                            "<p>La API oficial del PNCP (/consulta) falló en:</p>"
+                            f"<ul>{items}</ul>{extra}"
+                            "<p>Relanzar en el Mac: "
+                            "<code>licitaciones_env/bin/python run_bot.py</code></p>"
+                        ),
+                    )
+                    print("📧 Aviso de pasada incompleta enviado por e-mail.")
+                except Exception as e:
+                    print(f"⚠️  No se pudo enviar el aviso por e-mail: {e}")
+        # ─────────────────────────────────────────────────────────────────
+
         # As licitações já foram gravadas incrementalmente pelo callback.
         novas = novas_incremental
         
@@ -250,6 +295,34 @@ class MonitorLicitacoes:
         self.avisar_cambios(enviar_email=enviar_email)
 
         return novas
+
+    def _esperar_red(self, host: str = "pncp.gov.br",
+                     esperas_min=(1, 2, 5, 5, 5)) -> bool:
+        """
+        Comprueba que el Mac resuelve el PNCP antes de empezar y, si no, espera.
+
+        Añadido el 07/10/2026. La pasada de las 08:00 arrancó con el Mac sin
+        DNS (recién despertado o con la wifi cambiando) y a las 08:20
+        pncp.gov.br daba NameResolutionError. Media hora después ya resolvía,
+        pero para entonces el barrido había terminado. Ahora se reintenta
+        durante unos 18 minutos; si sigue sin red, se sigue igual y el fallo
+        acaba marcado como pasada incompleta.
+        """
+        for i, espera in enumerate((0,) + tuple(esperas_min)):
+            if espera:
+                print(f"   ⏳ sin resolver {host}; reintento en {espera} min "
+                      f"({i}/{len(esperas_min)})", flush=True)
+                time.sleep(espera * 60)
+            try:
+                socket.getaddrinfo(host, 443)
+                if i:
+                    print(f"   ✅ {host} vuelve a resolver", flush=True)
+                return True
+            except OSError as e:
+                ultimo = e
+        print(f"   ❌ {host} sigue sin resolver tras reintentar: {ultimo}", flush=True)
+        self.buscador.fallos_consulta.append(f"sin DNS para {host}: {ultimo}")
+        return False
 
     def refrescar(self, ids: List[str], enviar_email: bool = True):
         """
@@ -496,6 +569,11 @@ Ejemplos:
             dias_adelante=args.dias,
             enviar_email=not args.sem_email
         )
+        # Código 2 = pasada incompleta: run_bot.py lo cuenta como fallo y el
+        # log ya no cierra con "pasos con fallo: 0" (07/10/2026).
+        if getattr(monitor, "pasada_incompleta", False):
+            print("\n⚠️  monitor: pasada incompleta → código de salida 2")
+            sys.exit(2)
 
 
 if __name__ == "__main__":

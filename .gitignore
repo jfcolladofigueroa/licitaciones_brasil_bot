@@ -37,3 +37,7 @@ logs/
 # Documentos de la empresa generados por Claude y ajustes locales: NO versionar (repo público)
 Claude outputs/
 .claude/
+
+# Leilões (lista aparte, generada en cada pasada)
+leiloes.db
+leiloes.csv

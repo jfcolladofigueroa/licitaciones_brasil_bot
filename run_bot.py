@@ -51,6 +51,9 @@ LOG = LOGS / f"monitor_{date.today().isoformat()}.log"
 PASOS = [
     ("integridad BD ↔ disco", [sys.executable, "verificar_integridad.py"], 30 * 60),
     ("monitor", [sys.executable, "monitor.py"], 4 * 60 * 60),
+    # Añadido el 03/12/2026: leilões (el órgano VENDE) en lista aparte,
+    # leiloes.db y leiloes.csv. No toca licitacoes.db. Ver leiloes.py.
+    ("leilões", [sys.executable, "leiloes.py"], 30 * 60),
     ("limpieza de disco", ["/bin/bash", str(BASE / "limpiar_disco.sh")], 30 * 60),
     # Añadido el 07/10/2026: la cola de "pendientes de descarga" llegó a 4.115
     # con solo 170 abiertas. Borra de la BD las cerradas sin documentos y las

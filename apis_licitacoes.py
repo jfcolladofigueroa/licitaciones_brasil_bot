@@ -218,7 +218,12 @@ class PNCP_API:
             except Exception as e:
                 if tentativa == 3:
                     return {"data": [], "error": str(e)}
-                time.sleep(5)
+                # Sin conexión/DNS: esperar más (15, 30 s). Añadido el 25/11/2026.
+                if isinstance(e, requests.exceptions.ConnectionError) and \
+                        not isinstance(e, requests.exceptions.Timeout):
+                    time.sleep(15 * tentativa)
+                else:
+                    time.sleep(5)
         return {"data": [], "error": "max_retries"}
 
     def _buscar_proposta(
@@ -271,6 +276,17 @@ class PNCP_API:
             except requests.exceptions.Timeout:
                 print("⏳ timeout, reintentando...", end=" ", flush=True)
                 time.sleep(5)
+                continue
+            except requests.exceptions.ConnectionError as e:
+                # Sin conexión o sin DNS (NameResolutionError: el Mac no
+                # resuelve pncp.gov.br). Añadido el 25/11/2026: antes se
+                # abandonaba al primer fallo; ahora se espera 15, 30, 45 y 60 s.
+                if tentativa == 5:
+                    print(f"   ⚠️ Error: {e}")
+                    return {"data": [], "error": str(e)}
+                espera = 15 * tentativa
+                print(f"⏳ sin conexión/DNS, aguardando {espera}s...", end=" ", flush=True)
+                time.sleep(espera)
                 continue
             except Exception as e:
                 print(f"   ⚠️ Error: {e}")
@@ -603,8 +619,10 @@ class BuscadorLicitacoes:
 
         # Modalidades por defecto: las relevantes para servicios de TI
         if not modalidades:
-            modalidades = [6, 8]  # 6=Pregão Eletrônico, 8=Dispensa de Licitação
-            # Opcionales útiles: 5 (Concorrência Eletrônica), 9 (Inexigibilidade), 12 (Credenciamento)
+            # 03/12/2026 (Jose): se añaden 2=Diálogo Competitivo (Compras.gov lo
+            # publica desde el 30/11/2026) y 4=Concorrência Eletrônica.
+            modalidades = [6, 8, 2, 4]  # 6=Pregão Eletrônico, 8=Dispensa, 2=Diálogo Competitivo, 4=Concorrência Eletrônica
+            # Otras opcionales: 9 (Inexigibilidade), 12 (Credenciamento)
 
         print(f"\n📅 Propostas abertas até: {data_final}")
         print(f"📋 Modalidades: {modalidades}")
@@ -648,61 +666,9 @@ class BuscadorLicitacoes:
                         return total if total and total > 1 else None
                     # bajando: 2 es la última que falta (la 1 ya se hizo)
                     return actual - 1 if actual > 2 else None
-                while True:
-                    sufixo = f"/{total_paginas}" if total_paginas else ""
-                    print(f"   📄 Página {pagina}{sufixo}...", end=" ")
-
-                    resultado = self.api.buscar(
-                        data_final=data_final,
-                        codigo_modalidade=mod,
-                        uf=uf,
-                        pagina=pagina,
-                        tamanho_pagina=50
-                    )
-
-                    # En la 1ª página descubrimos el total real que ofrece la API
-                    if total_paginas is None:
-                        total_paginas = resultado.get("totalPaginas") or 0
-                        total_reg = resultado.get("totalRegistros") or 0
-                        print(f"({total_reg} reg / {total_paginas} pág)", end=" ")
-
-                    erro = resultado.get("error")
-                    dados = resultado.get("data", [])
-
-                    # Error tras agotar los reintentos internos: si aún quedan
-                    # páginas por delante, NO abortamos el barrido; omitimos esta
-                    # página y seguimos (un 5xx puntual no nos cuesta el resto).
-                    if erro:
-                        sig = _siguiente(pagina, total_paginas, descendente)
-                        if sig:
-                            print(f"⏭️  página {pagina} omitida (error {erro})")
-                            self.fallos_consulta.append(
-                                f"{mod_nome}: página {pagina} omitida ({erro})")
-                            pagina = sig; descendente = True
-                            time.sleep(5)
-                            continue
-                        print(f"⚠️  detenido en página {pagina} (error {erro})")
-                        self.fallos_consulta.append(
-                            f"{mod_nome}: detenido en página {pagina}"
-                            f"{'/' + str(total_paginas) if total_paginas else ''} ({erro})")
-                        break
-
-                    if not dados:
-                        # Página sem registos ÚTEIS. Se veio do fallback
-                        # /publicacao e a página original TINHA registos (todos
-                        # já encerrados), seguimos para a página seguinte.
-                        sig = _siguiente(pagina, total_paginas, descendente)
-                        if resultado.get("_pagina_tinha_dados") and sig:
-                            print("0 vigentes, seguindo")
-                            pagina = sig; descendente = True
-                            time.sleep(2)
-                            continue
-                        # Página vacía SIN error = no hay más resultados reales
-                        print("vazio")
-                        break
-
-                    print(f"{len(dados)} registros")
-
+                # Procesado de una página (extraído a función el 25/11/2026
+                # para poder reutilizarlo al reintentar páginas fallidas).
+                def _procesar(dados):
                     lote = []
                     for item in dados:
                         lic = self.api.parse_item(item)
@@ -734,6 +700,69 @@ class BuscadorLicitacoes:
                         except Exception as e:
                             print(f"   ⚠️ callback: {e}", end=" ")
 
+                pendientes = []  # páginas que fallaron: se reintentan al final
+
+                while True:
+                    sufixo = f"/{total_paginas}" if total_paginas else ""
+                    print(f"   📄 Página {pagina}{sufixo}...", end=" ")
+
+                    resultado = self.api.buscar(
+                        data_final=data_final,
+                        codigo_modalidade=mod,
+                        uf=uf,
+                        pagina=pagina,
+                        tamanho_pagina=50
+                    )
+
+                    # En la 1ª página descubrimos el total real que ofrece la API
+                    if total_paginas is None:
+                        total_paginas = resultado.get("totalPaginas") or 0
+                        total_reg = resultado.get("totalRegistros") or 0
+                        print(f"({total_reg} reg / {total_paginas} pág)", end=" ")
+
+                    erro = resultado.get("error")
+                    dados = resultado.get("data", [])
+
+                    # Error tras agotar los reintentos internos: si aún quedan
+                    # páginas por delante, NO abortamos el barrido; omitimos esta
+                    # página y seguimos (un 5xx puntual no nos cuesta el resto).
+                    if erro:
+                        sig = _siguiente(pagina, total_paginas, descendente)
+                        if sig:
+                            print(f"⏭️  página {pagina} omitida (error {erro}); se reintenta al final")
+                            pendientes.append(pagina)
+                            pagina = sig; descendente = True
+                            time.sleep(5)
+                            continue
+                        if pagina != 1:
+                            # Última página del barrido: también se reintenta al final.
+                            print(f"⏭️  página {pagina} omitida (error {erro}); se reintenta al final")
+                            pendientes.append(pagina)
+                            break
+                        print(f"⚠️  detenido en página {pagina} (error {erro})")
+                        self.fallos_consulta.append(
+                            f"{mod_nome}: detenido en página {pagina}"
+                            f"{'/' + str(total_paginas) if total_paginas else ''} ({erro})")
+                        break
+
+                    if not dados:
+                        # Página sem registos ÚTEIS. Se veio do fallback
+                        # /publicacao e a página original TINHA registos (todos
+                        # já encerrados), seguimos para a página seguinte.
+                        sig = _siguiente(pagina, total_paginas, descendente)
+                        if resultado.get("_pagina_tinha_dados") and sig:
+                            print("0 vigentes, seguindo")
+                            pagina = sig; descendente = True
+                            time.sleep(2)
+                            continue
+                        # Página vacía SIN error = no hay más resultados reales
+                        print("vazio")
+                        break
+
+                    print(f"{len(dados)} registros")
+
+                    _procesar(dados)
+
                     # Salvaguarda cuando la API no reporta total: página incompleta = fin
                     if not total_paginas and len(dados) < 50:
                         break
@@ -744,6 +773,39 @@ class BuscadorLicitacoes:
                     pagina = sig
                     descendente = True
                     time.sleep(5)  # Rate limiting entre páginas
+
+                # REINTENTO DE PÁGINAS FALLIDAS — añadido el 25/11/2026. El
+                # 24/11 a las 15:00 la página 2 de 62 de Dispensas dio 500,
+                # timeouts y al final NameResolutionError (el Mac no resolvía
+                # pncp.gov.br): se perdieron 50 registros y la pasada quedó
+                # "incompleta". Ahora las páginas que fallan se guardan en
+                # `pendientes` y se reintentan UNA vez al terminar la
+                # modalidad, tras 60 s. Solo las que vuelven a fallar cuentan
+                # como fallo (y siguen avisando por e-mail vía monitor.py).
+                if pendientes:
+                    print(f"\n   🔁 {len(pendientes)} página(s) fallida(s) en {mod_nome}: "
+                          f"{sorted(pendientes)}. Reintento en 60 s...")
+                    time.sleep(60)
+                    for p in sorted(pendientes, reverse=True):
+                        print(f"   📄 Reintento página {p}/{total_paginas}...", end=" ")
+                        r2 = self.api.buscar(
+                            data_final=data_final,
+                            codigo_modalidade=mod,
+                            uf=uf,
+                            pagina=p,
+                            tamanho_pagina=50
+                        )
+                        if r2.get("error"):
+                            print(f"❌ sigue fallando ({r2.get('error')})")
+                            self.fallos_consulta.append(
+                                f"{mod_nome}: página {p}/{total_paginas} perdida "
+                                f"tras reintento ({r2.get('error')})")
+                            continue
+                        d2 = r2.get("data", [])
+                        print(f"✅ {len(d2)} registros (recuperada)")
+                        if d2:
+                            _procesar(d2)
+                        time.sleep(5)
 
                 time.sleep(5)  # Pausa entre modalidades
         

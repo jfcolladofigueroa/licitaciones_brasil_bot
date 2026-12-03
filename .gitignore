@@ -33,3 +33,7 @@ logs/
 # Journal de SQLite (modo PERSIST) y copias de seguridad de la BD
 *.db-journal
 *.db.bak*
+
+# Documentos de la empresa generados por Claude y ajustes locales: NO versionar (repo público)
+Claude outputs/
+.claude/

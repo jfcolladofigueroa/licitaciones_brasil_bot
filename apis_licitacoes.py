@@ -140,6 +140,9 @@ class PNCP_API:
             "Accept": "*/*",
             "User-Agent": "Mozilla/5.0 (compatible; MonitorLicitacoes/2.0)"
         })
+        # Modalidades en las que /proposta ya falló en la página 1 de esta
+        # pasada: las páginas siguientes van directas a /publicacao (05/12/2026).
+        self._solo_publicacao = set()
     
     def buscar(
         self,
@@ -157,6 +160,15 @@ class PNCP_API:
         cai automaticamente para /publicacao (por data de publicação) e filtra
         localmente as que ainda estão com propostas abertas.
         """
+        # 05/12/2026: si /proposta ya falló en la página 1 de esta modalidad,
+        # no volver a pedirla en cada página. Antes se pedía SIEMPRE primero
+        # (con hasta 5 reintentos de 60 s si daba timeout) y luego se caía a
+        # /publicacao: cientos de peticiones inútiles por pasada, y las cinco
+        # pasadas del 03/12 al 05/12 se cortaron a los 240 min.
+        clave = (codigo_modalidade, uf)
+        if pagina != 1 and clave in self._solo_publicacao:
+            return self._buscar_publicacao(data_final, codigo_modalidade, uf,
+                                           pagina, tamanho_pagina)
         r = self._buscar_proposta(data_final, codigo_modalidade, uf,
                                   pagina, tamanho_pagina)
         if r.get("data"):
@@ -164,6 +176,7 @@ class PNCP_API:
 
         # /proposta veio vazio -> tentar fallback só na primeira página
         if pagina == 1:
+            self._solo_publicacao.add(clave)
             print("   ↩️  /proposta vazio, usando /publicacao...", end=" ", flush=True)
         return self._buscar_publicacao(data_final, codigo_modalidade, uf,
                                        pagina, tamanho_pagina)
@@ -672,6 +685,13 @@ class BuscadorLicitacoes:
                     lote = []
                     for item in dados:
                         lic = self.api.parse_item(item)
+                        # 05/12/2026: el filtro de términos va ANTES de pedir
+                        # el detalle. Antes se pedía la fecha de cierre de
+                        # TODAS las filas sin fecha (en /publicacao, casi
+                        # todas): ~50 peticiones extra por página para filas
+                        # que luego se descartaban por no ser de software.
+                        pasa = not ((termos and not lic.contem_termo(termos)) or
+                                    (exclusoes and lic.contem_termo(exclusoes)))
                         # Corte de la hemorragia en origen: el fallback
                         # /publicacao deja pasar a propósito las filas sin
                         # dataEncerramentoProposta (para no perderlas), y
@@ -680,14 +700,12 @@ class BuscadorLicitacoes:
                         # 2.242 de ellas en agosto de 2026. Preguntamos el
                         # detalle ANTES de guardar; si tampoco lo tiene, se
                         # guarda NULL igual y lo recoge rellenar_fechas.py.
-                        if completar_fechas and lic.data_encerramento is None:
+                        if completar_fechas and pasa and lic.data_encerramento is None:
                             self._completar_por_detalle(lic)
                         todas.append(lic)
                         # Só entra no lote (gravação incremental) o que passa
                         # o MESMO filtro de termos/exclusões aplicado no fim.
-                        if termos and not lic.contem_termo(termos):
-                            continue
-                        if exclusoes and lic.contem_termo(exclusoes):
+                        if not pasa:
                             continue
                         lote.append(lic)
 
@@ -772,7 +790,7 @@ class BuscadorLicitacoes:
                         break
                     pagina = sig
                     descendente = True
-                    time.sleep(5)  # Rate limiting entre páginas
+                    time.sleep(2)  # Rate limiting entre páginas (5 s -> 2 s el 05/12/2026)
 
                 # REINTENTO DE PÁGINAS FALLIDAS — añadido el 25/11/2026. El
                 # 24/11 a las 15:00 la página 2 de 62 de Dispensas dio 500,
